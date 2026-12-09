@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from difflib import SequenceMatcher
 from functools import lru_cache
+from itertools import chain
 from urllib.parse import quote, urljoin, urlsplit
 
 import requests
@@ -46,6 +47,7 @@ import pandas as pd
 import fitz
 
 from bs4 import BeautifulSoup
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from rapidfuzz import fuzz
 from tqdm import tqdm
 
@@ -53,10 +55,11 @@ from tqdm import tqdm
 # БЛОК 2. НАСТРОЙКИ
 # =========================
 
-# Пути вычисляются относительно папки скрипта.
+# Пути к исходным файлам, результатам и журналу.
 SCRIPT_FOLDER = Path(__file__).resolve().parent
-INPUT_FILE = SCRIPT_FOLDER / "decoded_rubr_new_2_291.03_2010_2023.xlsx"
+INPUT_FOLDER = SCRIPT_FOLDER / "xlsx"
 OUTPUT_FOLDER = SCRIPT_FOLDER / "Articles_Results"
+LOG_FILE = SCRIPT_FOLDER / "article_processor_local.log"
 
 
 # ------------------------------------------------
@@ -144,7 +147,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
     handlers=[
         logging.FileHandler(
-            SCRIPT_FOLDER / "article_processor_local.log",
+            LOG_FILE,
             encoding="utf-8"
         ),
         logging.StreamHandler()
@@ -331,30 +334,44 @@ def text_hash(text):
 # БЛОК 7. ОПРЕДЕЛЕНИЕ ЯЗЫКА ОРИГИНАЛА
 # =========================
 
+LANGUAGE_CODES = {
+    alias: code
+    for code, aliases in {
+        "RU": ("русский", "рус", "ru", "russian", "rus"),
+        "EN": ("английский", "англ", "en", "english", "eng"),
+    }.items()
+    for alias in aliases
+}
+
+LANGUAGE_FOLDERS = {
+    "RU": "Русские",
+    "EN": "Английские",
+    "OTHER": "Другие языки",
+    "UNKNOWN": "Язык не указан",
+}
+
+
+def language_codes(value):
+    return [
+        LANGUAGE_CODES.get(part, "OTHER")
+        for raw in re.split(r"[/\\,;]+", cell_text(value).casefold())
+        if (part := raw.strip().rstrip("."))
+    ]
+
+
 def normalize_language(value):
-
-    """
-    Определяем язык по колонке Язык.
-
-    ВНИМАНИЕ:
-    Здесь НЕ определяется язык реферата.
-
-    Используется исключительно значение колонки Язык,
-    которое характеризует язык оригинальной публикации.
-    """
-
-    if pd.isna(value):
-        return "OTHER"
-
-    languages = {
-        part.strip().rstrip(".")
-        for part in re.split(r"[/\\,;]+", str(value).casefold())
-    }
-    if languages & {"русский", "рус", "ru", "russian", "rus"}:
+    """Определяет допустимость статьи по языкам в исходной таблице."""
+    languages = language_codes(value)
+    if "RU" in languages:
         return "RU"
-    if languages & {"английский", "англ", "en", "english", "eng"}:
+    if "EN" in languages:
         return "EN"
-    return "OTHER"
+    return "OTHER" if languages else "UNKNOWN"
+
+
+def article_language_folder(value):
+    languages = language_codes(value)
+    return LANGUAGE_FOLDERS[languages[0] if languages else "UNKNOWN"]
 
 
 # =========================
@@ -850,18 +867,18 @@ def find_published_pdf(doi, openalex_item, crossref=None, response=None, page=No
             + doi
         )
 
-        response = request_get(
+        unpaywall_response = request_get(
             url,
             params={
                 "email": UNPAYWALL_EMAIL
             }
         )
 
-        if response:
+        if unpaywall_response:
 
             try:
 
-                data = response.json()
+                data = unpaywall_response.json()
 
                 locations = data.get(
                     "oa_locations",
@@ -968,6 +985,124 @@ def find_published_pdf(doi, openalex_item, crossref=None, response=None, page=No
 # =========================
 # БЛОК 13. СКАЧИВАНИЕ PDF
 # =========================
+
+def find_doaj_articles(title, doi):
+    clean_title = title.replace('"', ' ')
+    terms = [f'bibjson.title:"{clean_title}"']
+    if doi:
+        terms.append(f'bibjson.identifier.id:"{doi}"')
+    query = " OR ".join(terms)
+    response = request_get(
+        "https://doaj.org/api/v4/search/articles/" + quote(query, safe=""),
+        params={"pageSize": 5}, timeout=12,
+    )
+    if response is None:
+        return
+    try:
+        records = response.json().get("results") or []
+    except ValueError:
+        return
+
+    for record in records:
+        article = record.get("bibjson") or {}
+        yield {
+            "source": "DOAJ",
+            "title": article.get("title") or "",
+            "authors": [author.get("name") or "" for author in article.get("author") or []],
+            "year": parse_year(article.get("year")),
+            "doi": next((
+                item.get("id") or "" for item in article.get("identifier") or []
+                if item.get("type") == "doi"
+            ), ""),
+            "abstracts": [article.get("abstract") or ""],
+            "urls": [
+                link.get("url") or "" for link in article.get("link") or []
+                if link.get("type") == "fulltext"
+            ],
+        }
+
+
+def find_europe_pmc_articles(title, doi):
+    clean_title = title.replace('"', ' ')
+    query = f'TITLE:"{clean_title}"'
+    if doi:
+        query += f' OR DOI:"{doi}"'
+    response = request_get(
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+        params={"query": f"({query}) NOT SRC:PPR", "format": "json", "resultType": "core", "pageSize": 5},
+        timeout=12,
+    )
+    if response is None:
+        return
+    try:
+        records = (response.json().get("resultList") or {}).get("result") or []
+    except ValueError:
+        return
+
+    for article in records:
+        abstract_html = article.get("abstractText") or ""
+        yield {
+            "source": "Europe PMC",
+            "title": article.get("title") or "",
+            "authors": [
+                author.get("fullName") or author.get("lastName") or ""
+                for author in (article.get("authorList") or {}).get("author") or []
+            ],
+            "year": parse_year(article.get("pubYear")),
+            "doi": article.get("doi") or "",
+            "abstracts": [BeautifulSoup(abstract_html, "html.parser").get_text(" ", strip=True)],
+            "urls": [
+                link.get("url") or ""
+                for link in (article.get("fullTextUrlList") or {}).get("fullTextUrl") or []
+                if link.get("availabilityCode") == "OA"
+                and (link.get("site") or "").casefold() == "publisher"
+            ],
+        }
+
+
+def russian_article_sources(title, authors, year, doi):
+    normalized_title = normalize_title(title)
+    for search in (find_doaj_articles, find_europe_pmc_articles):
+        for article in search(title, doi):
+            candidate_doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", article["doi"], flags=re.I)
+            if doi and candidate_doi:
+                if doi.casefold() == candidate_doi.casefold():
+                    yield article
+                continue
+            title_score = fuzz.ratio(normalized_title, normalize_title(article["title"]))
+            candidate_authors = [
+                {"family": parts[-1], "given": " ".join(parts[:-1])}
+                for name in article["authors"]
+                if (parts := [word for word in normalize_text(name).split() if len(word) > 1])
+            ]
+            if authors and candidate_authors:
+                score = bibliographic_score(title_score, authors, candidate_authors, year, article["year"])
+                if score >= RELIABLE_MATCH_SCORE:
+                    yield article
+            elif title_score == 100 and year and article["year"] == year:
+                yield article
+
+
+def supplementary_pdf_candidates(articles):
+    for article in articles:
+        for url in article["urls"]:
+            if urlsplit(url).scheme not in {"http", "https"}:
+                continue
+            if urlsplit(url).path.lower().endswith(".pdf"):
+                yield {"url": url, "source": article["source"]}
+                continue
+            response = request_get(url, timeout=15)
+            if response is None:
+                continue
+            page = BeautifulSoup(response.content, "html.parser") if "text/html" in response.headers.get("Content-Type", "").lower() else None
+            for pdf_url in publisher_pdf_urls(response, page):
+                if urlsplit(pdf_url).scheme in {"http", "https"}:
+                    yield {
+                        "url": pdf_url,
+                        "source": article["source"],
+                        "content": response.content if response.content.startswith(b"%PDF-") else None,
+                    }
+
 
 def fetch_pdf(url):
     """Получаем PDF в память для проверки аннотации."""
@@ -1330,6 +1465,8 @@ EMPTY_RESULT = {
     "Статус_поиска": "",
     "URL_публикации": "",
     "Источник_PDF": "",
+    "Источник_аннотации": "",
+    "URL_поиска_КиберЛенинка": "",
     "PDF": "",
     "Решение": "",
     "Причина": ""
@@ -1372,6 +1509,14 @@ def process_article(row, pdf_folder):
     # 1. ФИЛЬТРАЦИЯ ПО ЯЗЫКУ ОРИГИНАЛА
     # --------------------------------------------
 
+    if language == "UNKNOWN":
+        result.update(
+            Решение="REVIEW",
+            Причина="Не указан язык оригинальной публикации",
+            Статус_поиска="NOT_SEARCHED",
+        )
+        return result
+
     if language == "OTHER":
 
         result["Решение"] = "DELETE"
@@ -1412,36 +1557,35 @@ def process_article(row, pdf_folder):
     crossref = found["crossref"]
     openalex = found["openalex"]
 
-    if not crossref and not openalex:
-
-        result["Решение"] = "REVIEW"
-
-        result["Статус_поиска"] = "SEARCH_UNAVAILABLE" if found["search_error"] else "NOT_FOUND"
-
-        result["Причина"] = found["search_error"] or (
-            "Публикация не найдена "
-            "или совпадение недостаточно надёжное"
-        )
-
-        return result
-
-    result["DOI"] = found["doi"]
-
-    result["Найденное_название"] = found[
-        "title_found"
-    ]
-
-    result["Издатель"] = found[
-        "publisher"
-    ]
-
-    if max(found["match_score"], found.get("openalex_match_score", 0)) < RELIABLE_MATCH_SCORE:
+    reliable_match = max(found["match_score"], found.get("openalex_match_score", 0)) >= RELIABLE_MATCH_SCORE
+    extra_articles = None
+    if language == "RU":
+        result["URL_поиска_КиберЛенинка"] = "https://cyberleninka.ru/search?q=" + quote(title)
+        if not reliable_match:
+            extra_articles = list(russian_article_sources(title, authors, year, ""))
+    if not reliable_match and not extra_articles:
         result.update(
             Решение="REVIEW",
-            Статус_поиска="SEARCH_UNAVAILABLE" if found["search_error"] else "LOW_CONFIDENCE",
-            Причина=found["search_error"] or "Недостаточно надёжное совпадение библиографических данных",
+            Статус_поиска=(
+                "SEARCH_UNAVAILABLE" if found["search_error"]
+                else "LOW_CONFIDENCE" if crossref or openalex else "NOT_FOUND"
+            ),
+            Причина=found["search_error"] or "Публикация не найдена или совпадение недостаточно надёжное",
         )
         return result
+
+    if reliable_match:
+        result.update(DOI=found["doi"], Найденное_название=found["title_found"], Издатель=found["publisher"])
+    else:
+        article = extra_articles[0]
+        result.update(DOI=article["doi"], Найденное_название=article["title"])
+        found.update(doi=article["doi"], abstract="", alternate_abstract="")
+        if article["doi"]:
+            extra_articles = [
+                item for item in extra_articles
+                if not item["doi"] or item["doi"].casefold() == article["doi"].casefold()
+            ]
+        crossref = openalex = None
 
     result["Статус_поиска"] = "FOUND"
     if not normalize_text(reference):
@@ -1451,20 +1595,20 @@ def process_article(row, pdf_folder):
     original_abstract = found["abstract"]
     comparison = compare_abstracts(reference, original_abstract)
     matching_statuses = {"EXACT", "TRANSLATED"}
+    priorities = {"EXACT": 4, "TRANSLATED": 3, "REVIEW": 2, "DIFFERENT": 1, "NO_ABSTRACT": 0}
     alternate = found.get("alternate_abstract")
     if alternate and comparison["status"] not in matching_statuses:
         alternate_comparison = compare_abstracts(reference, alternate)
-        if alternate_comparison["status"] in matching_statuses or (
-            comparison["status"] == "DIFFERENT" and alternate_comparison["status"] == "REVIEW"
-        ):
+        if priorities[alternate_comparison["status"]] > priorities[comparison["status"]]:
             comparison, original_abstract = alternate_comparison, alternate
+
+    if found["doi"]:
+        result["URL_публикации"] = "https://doi.org/" + quote(found["doi"], safe="/")
 
     if comparison["status"] not in matching_statuses:
         response, page = publisher_page(found["doi"])
         if response is not None:
             result["URL_публикации"] = response.url
-        elif found["doi"]:
-            result["URL_публикации"] = "https://doi.org/" + quote(found["doi"], safe="/")
 
         if page is not None:
             for tag in page.find_all("meta", attrs={"name": re.compile(r"^citation_abstract$", re.I)}):
@@ -1472,12 +1616,38 @@ def process_article(row, pdf_folder):
                 if not abstract:
                     continue
                 page_comparison = compare_abstracts(reference, abstract)
-                if page_comparison["status"] != "NO_ABSTRACT":
+                if priorities[page_comparison["status"]] > priorities[comparison["status"]]:
                     comparison, original_abstract = page_comparison, abstract
+                if comparison["status"] == "EXACT":
                     break
 
+    if language == "RU" and comparison["status"] not in matching_statuses:
+        if extra_articles is None:
+            extra_articles = list(russian_article_sources(title, authors, year, found["doi"]))
+        for article in extra_articles:
+            if not result["URL_публикации"]:
+                result["URL_публикации"] = article.get("page_url") or next(iter(article["urls"]), "")
+            for abstract in article["abstracts"]:
+                comparison_from_catalog = compare_abstracts(reference, abstract)
+                if priorities[comparison_from_catalog["status"]] > priorities[comparison["status"]]:
+                    comparison, original_abstract = comparison_from_catalog, abstract
+                    result["Источник_аннотации"] = article["source"]
+                if comparison["status"] == "EXACT":
+                    break
+            if comparison["status"] == "EXACT":
+                break
+
     if comparison["status"] not in matching_statuses:
-        for candidate in find_published_pdf(found["doi"], openalex, crossref, response, page):
+        different_pdf = None
+        candidates = chain(
+            find_published_pdf(found["doi"], openalex, crossref, response, page),
+            supplementary_pdf_candidates(extra_articles or []),
+        )
+        tried_pdf_urls = set()
+        for candidate in candidates:
+            if candidate["url"] in tried_pdf_urls and not candidate.get("content"):
+                continue
+            tried_pdf_urls.add(candidate["url"])
             pdf_content = candidate.get("content") or fetch_pdf(candidate["url"])
             if pdf_content is None:
                 continue
@@ -1486,28 +1656,34 @@ def process_article(row, pdf_folder):
             if not pdf_abstracts:
                 continue
 
-            # Совпадение с любой языковой версией исключает сохранение PDF.
-            priorities = {"EXACT": 4, "TRANSLATED": 3, "REVIEW": 2, "DIFFERENT": 1, "NO_ABSTRACT": 0}
-            comparison, original_abstract = max(
+            pdf_comparison, pdf_abstract = max(
                 ((compare_abstracts(reference, abstract), abstract) for abstract in pdf_abstracts),
                 key=lambda pair: priorities[pair[0]["status"]],
             )
-            if comparison["status"] == "DIFFERENT":
-                pdf_name = (
-                    safe_filename(row.get("ID", "article"))
-                    + "_"
-                    + safe_filename(title)
-                    + ".pdf"
-                )
-                pdf_path = pdf_folder / pdf_name
-                pdf_folder.mkdir(parents=True, exist_ok=True)
-                pdf_path.write_bytes(pdf_content)
-                result["PDF"] = str(pdf_path)
-                result["URL_публикации"] = candidate["url"]
-                result["Источник_PDF"] = candidate["source"]
-                break
+            if (
+                pdf_comparison["status"] == "DIFFERENT"
+                and different_pdf is None
+                and priorities[comparison["status"]] <= priorities["DIFFERENT"]
+            ):
+                different_pdf = candidate, pdf_content
+                comparison, original_abstract = pdf_comparison, pdf_abstract
+                result["Источник_аннотации"] = candidate["source"]
+            elif priorities[pdf_comparison["status"]] > priorities[comparison["status"]]:
+                comparison, original_abstract = pdf_comparison, pdf_abstract
+                result["Источник_аннотации"] = candidate["source"]
             if comparison["status"] in matching_statuses:
                 break
+
+        if comparison["status"] == "DIFFERENT" and different_pdf is not None:
+            candidate, pdf_content = different_pdf
+            pdf_name = safe_filename(row.get("ID", "article")) + "_" + safe_filename(title) + ".pdf"
+            language_folder = article_language_folder(row.get("Язык"))
+            pdf_path = pdf_folder.parent / language_folder / pdf_folder.name / pdf_name
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            pdf_path.write_bytes(pdf_content)
+            result["PDF"] = str(pdf_path)
+            result["URL_публикации"] = candidate["url"]
+            result["Источник_PDF"] = candidate["source"]
 
     status = comparison["status"]
     result.update(
@@ -1566,14 +1742,7 @@ def process_excel_file(file_path, limit=None):
         OUTPUT_FOLDER / (file_path.stem if limit is None else f"{file_path.stem}_sample_{limit}")
     )
 
-    pdf_folder = (
-        file_output_folder / "PDF"
-    )
-
-    pdf_folder.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    pdf_folder = file_output_folder / "PDF"
 
     # Читаем Excel.
 
@@ -1591,7 +1760,7 @@ def process_excel_file(file_path, limit=None):
             f"Не удалось прочитать {file_path.name}: {error}"
         )
 
-        return
+        return False
 
     # Проверяем наличие необходимых колонок.
 
@@ -1604,10 +1773,10 @@ def process_excel_file(file_path, limit=None):
     if missing_columns:
 
         logger.error(
-            f"В файле отсутствуют колонки: {missing_columns}"
+            f"В файле {file_path.name} отсутствуют колонки: {missing_columns}"
         )
 
-        return
+        return False
 
     # Создаём список результатов.
 
@@ -1647,6 +1816,12 @@ def process_excel_file(file_path, limit=None):
     # --------------------------------------------
 
     results_df = pd.DataFrame(results, columns=list(EMPTY_RESULT))
+    results_df["Папка_по_языку"] = df["Язык"].map(article_language_folder)
+    pdf_downloaded = results_df["PDF"].fillna("").ne("")
+    results_df["Статус_PDF"] = pdf_downloaded.map({
+        True: "Скачан",
+        False: "Требуется ручное скачивание",
+    })
 
     full_df = pd.concat(
         [
@@ -1679,62 +1854,56 @@ def process_excel_file(file_path, limit=None):
         full_df["Решение"] == "DELETE"
     ].copy()
 
-    # --------------------------------------------
-    # 3. СОХРАНЯЕМ EXCEL
-    # --------------------------------------------
-
-    keep_df.to_excel(
-        file_output_folder / "Отобранные_статьи.xlsx",
-        index=False
-    )
-
-    review_df.to_excel(
-        file_output_folder / "Требуют_проверки.xlsx",
-        index=False
-    )
-
-    deleted_df.to_excel(
-        file_output_folder / "Удаленные_статьи.xlsx",
-        index=False
-    )
-
-    full_df.to_excel(
-        file_output_folder / "Полный_отчет.xlsx",
-        index=False
-    )
-
-    # --------------------------------------------
-    # 4. СТАТИСТИКА
-    # --------------------------------------------
-
     statistics = {
         "Исходный_файл": file_path.name,
         "Всего_записей": len(df),
         "Оставлено": len(keep_df),
         "Удалено": len(deleted_df),
         "Требуют_проверки": len(review_df),
-        "Скачано_PDF": int(
-            keep_df["PDF"].astype(str).str.endswith(".pdf").sum()
-        )
+        "Скачано_PDF": int(pdf_downloaded.sum()),
+        "Требуется_ручное_скачивание_PDF": int((~pdf_downloaded).sum()),
     }
 
-    pd.DataFrame(
-        [statistics]
-    ).to_excel(
-        file_output_folder / "Статистика.xlsx",
-        index=False
-    )
+    reports = {
+        "Полный_отчет.xlsx": full_df,
+        "Отобранные_статьи.xlsx": keep_df,
+        "Требуют_проверки.xlsx": review_df,
+        "Удаленные_статьи.xlsx": deleted_df,
+        "Статистика.xlsx": pd.DataFrame([statistics]),
+    }
+    for folder in LANGUAGE_FOLDERS.values():
+        articles = keep_df.loc[keep_df["Папка_по_языку"] == folder]
+        if folder in ("Русские", "Английские") or not articles.empty:
+            reports[Path(folder) / "Отобранные_статьи.xlsx"] = articles
+
+    all_saved = True
+    for name, report in reports.items():
+        path = file_output_folder / name
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # В полученных с сайтов текстах встречаются служебные символы,
+            # которые openpyxl не может записать в ячейку.
+            export = report.apply(lambda column: column.map(clean_excel_cell))
+            export.to_excel(path, engine="openpyxl", index=False)
+        except Exception:
+            logger.exception("Не удалось сохранить отчёт: %s", path)
+            all_saved = False
+        else:
+            logger.info("Сохранён отчёт: %s", path)
 
     logger.info(
-        f"Завершено: {file_path.name}"
-    )
-
-    logger.info(
-        f"Всего: {len(df)} | "
+        f"{file_path.name} | Всего: {len(df)} | "
         f"Оставлено: {len(keep_df)} | "
         f"Удалено: {len(deleted_df)} | "
         f"Проверка: {len(review_df)}"
     )
+    return all_saved
+
+
+def clean_excel_cell(value):
+    if isinstance(value, str):
+        return ILLEGAL_CHARACTERS_RE.sub("", value)
+    return value
 
 
 # =========================
@@ -1743,16 +1912,40 @@ def process_excel_file(file_path, limit=None):
 
 def main():
     parser = argparse.ArgumentParser(description="Проверка рефератов по оригинальным аннотациям")
-    parser.add_argument("input", nargs="?", type=Path, default=INPUT_FILE)
-    parser.add_argument("--limit", type=int, help="Проверить первые N строк и сохранить пробный отчёт")
+    parser.add_argument(
+        "input", nargs="?", type=Path, default=INPUT_FOLDER,
+        help="Excel-файл или папка с файлами .xlsx (по умолчанию %(default)s)",
+    )
+    parser.add_argument("--limit", type=int, help="Проверить первые N строк каждого файла")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit должен быть положительным")
-    if not args.input.is_file():
-        raise FileNotFoundError(f"Excel-файл не найден: {args.input}")
 
-    OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
-    process_excel_file(args.input, limit=args.limit)
+    if args.input.is_file():
+        files = [args.input]
+    elif args.input.is_dir():
+        files = sorted(
+            path for path in args.input.glob("*.xlsx")
+            if path.is_file() and not path.name.startswith("~$")
+        )
+        if not files:
+            parser.error(f"В папке нет файлов .xlsx: {args.input}")
+    else:
+        parser.error(f"Путь не найден: {args.input}")
+
+    failed = []
+    for path in files:
+        try:
+            if not process_excel_file(path, limit=args.limit):
+                failed.append(path.name)
+        except Exception:
+            logger.exception("Не удалось обработать файл: %s", path)
+            failed.append(path.name)
+
+    if failed:
+        logger.error("Обработка или выгрузка завершилась с ошибкой: %s", ", ".join(failed))
+        return 1
+    return 0
 
 
 # =========================
@@ -1761,4 +1954,4 @@ def main():
 
 if __name__ == "__main__":
 
-    main()
+    raise SystemExit(main())
