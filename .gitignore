@@ -1,0 +1,10 @@
+.DS_Store
+.venv/
+.venv-*/
+__pycache__/
+*.py[cod]
+*.log
+.env
+.env.*
+Articles_Results/
+/decoded_rubr_new_2_291.03_2010_2023.xlsx

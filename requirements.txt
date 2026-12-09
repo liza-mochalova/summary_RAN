@@ -1,0 +1,8 @@
+beautifulsoup4
+openpyxl
+pandas
+PyMuPDF
+rapidfuzz
+requests
+sentence-transformers
+tqdm
