@@ -59,8 +59,8 @@ from tqdm import tqdm
 
 # Пути к исходным файлам, результатам и журналу.
 SCRIPT_FOLDER = Path(__file__).resolve().parent
-INPUT_FOLDER = Path(r"C:\Users\askuser\Desktop\mat\summary\reports_29\excel\decode")
-OUTPUT_FOLDER = Path(r"C:\Users\askuser\Desktop\mat\summary\reports_29\excel\decode\Articles_Results")
+INPUT_FOLDER = Path(r"C:\Users\askuser\Desktop\mat\summary_new\summary_RAN\xlsx")
+OUTPUT_FOLDER = Path(r"C:\Users\askuser\Desktop\mat\summary_new\summary_RAN\xlsx\Articles_Results")
 LOG_FILE = Path("article_processor.log")
 
 
