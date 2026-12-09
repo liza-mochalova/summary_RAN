@@ -33,7 +33,9 @@ import re
 import time
 import hashlib
 import logging
+import multiprocessing
 import unicodedata
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -1723,7 +1725,7 @@ def process_article(row, pdf_folder):
 # БЛОК 18. ОБРАБОТКА ОДНОГО EXCEL
 # =========================
 
-def process_excel_file(file_path, limit=None):
+def process_excel_file(file_path, limit=None, show_progress=True):
 
     """
     Обрабатываем один Excel-файл.
@@ -1785,7 +1787,8 @@ def process_excel_file(file_path, limit=None):
     for _, row in tqdm(
         df.iterrows(),
         total=len(df),
-        desc=file_path.name
+        desc=file_path.name,
+        disable=not show_progress,
     ):
 
         try:
@@ -1917,7 +1920,13 @@ def main():
         help="Excel-файл или папка с файлами .xlsx (по умолчанию %(default)s)",
     )
     parser.add_argument("--limit", type=int, help="Проверить первые N строк каждого файла")
+    parser.add_argument(
+        "--workers", type=int, default=1,
+        help="Количество Excel-файлов, обрабатываемых одновременно (по умолчанию %(default)s)",
+    )
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers должен быть положительным")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit должен быть положительным")
 
@@ -1933,17 +1942,38 @@ def main():
     else:
         parser.error(f"Путь не найден: {args.input}")
 
+    worker_count = min(args.workers, len(files))
     failed = []
-    for path in files:
-        try:
-            if not process_excel_file(path, limit=args.limit):
+    if worker_count == 1:
+        for path in files:
+            try:
+                if not process_excel_file(path, limit=args.limit):
+                    failed.append(path.name)
+            except Exception:
+                logger.exception("Не удалось обработать файл: %s", path)
                 failed.append(path.name)
-        except Exception:
-            logger.exception("Не удалось обработать файл: %s", path)
-            failed.append(path.name)
+    else:
+        logger.info("Файлов в очереди: %s, одновременно обрабатываются: %s", len(files), worker_count)
+        # Отдельные процессы изолируют модель, HTTP-сессию и операции PyMuPDF.
+        with ProcessPoolExecutor(
+            max_workers=worker_count,
+            mp_context=multiprocessing.get_context("spawn"),
+        ) as executor:
+            pending = {
+                executor.submit(process_excel_file, path, args.limit, False): path
+                for path in files
+            }
+            for future in as_completed(pending):
+                path = pending[future]
+                try:
+                    if not future.result():
+                        failed.append(path.name)
+                except Exception:
+                    logger.exception("Не удалось обработать файл: %s", path)
+                    failed.append(path.name)
 
     if failed:
-        logger.error("Обработка или выгрузка завершилась с ошибкой: %s", ", ".join(failed))
+        logger.error("Обработка или выгрузка завершилась с ошибкой: %s", ", ".join(sorted(failed)))
         return 1
     return 0
 
