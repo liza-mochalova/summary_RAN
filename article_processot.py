@@ -1780,6 +1780,11 @@ def process_excel_file(file_path, limit=None, show_progress=True):
 
         return False
 
+    for code in ("RU", "EN"):
+        (file_output_folder / LANGUAGE_FOLDERS[code] / pdf_folder.name).mkdir(
+            parents=True, exist_ok=True,
+        )
+
     # Создаём список результатов.
 
     results = []
